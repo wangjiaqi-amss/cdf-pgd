@@ -62,7 +62,9 @@ Run the full suite (all experiments in order, then the figures):
 Results are accumulated in `results/results.json`; figures are written
 to `figures/`.  Re-running a single experiment only overwrites the
 entries it owns, so the remaining entries are preserved.  Use `--resume`
-to skip already-completed solves.
+to skip compatible completed solves. If you have results from the earlier
+wall-clock version, save that directory and start with a fresh `results/`
+directory to generate CDF-PGD CPU timings.
 
 ## Command-Line Interface
 
@@ -71,7 +73,7 @@ to skip already-completed solves.
 | Argument | Type | Description                                                  |
 | -------- | ---- | ------------------------------------------------------------ |
 | `--exp`  | str  | Required. Experiment name: sphere, graph, eq-sphere, eq-graph, migration, denoise, figures, or all |
-| `--resume` | flag | Skip solves that already have a saved result; a source change since the saved run is rejected |
+| `--resume` | flag | Skip compatible saved solves. A change to the recorded source hash prevents resuming. CDF-PGD requires a saved CPU-time record. |
 | `--nproc` | int | Number of worker processes. Timed solves run serially, so only 1 is accepted (any other value is a usage error) |
 
 ## Experiments
@@ -129,9 +131,9 @@ instances as the reference.
 
 ## Methods
 
-All methods are compared on the same problem instance, under the identical
-stopping measure (the distance of -grad f to the normal cone of the
-feasible set) and the identical per-solve budget.
+The sphere and graph comparisons use the same problem instances and
+endpoint diagnostics. The time limits below are measured in process CPU
+seconds for CDF-PGD and wall-clock seconds for the comparison solvers.
 
 ### 1. CDF-PGD (proposed, Algorithm 2)
 
@@ -190,13 +192,13 @@ plus the denoising panel).
 
 ### Features
 
-- Subprocess isolation: each timed solve runs in its own spawn
-  subprocess, and solves run serially (`--nproc 1`).
-- Watchdog deadlines: an external watchdog enforces the wall-clock
-  budget even during native LAPACK calls; the last completed iterate is
-  retained and reported.
+- Synthetic solves run serially in separate worker processes
+  (`--nproc 1`). The migration and denoising drivers call CDF-PGD in the
+  main process.
+- CDF-PGD checks its CPU budget at completed iterates. The synthetic
+  comparison solvers use an external watchdog for their wall-clock budgets.
 - Persistent checkpoints: `results/results.json` is saved after every
-  completed solve (atomic rename); `--resume` skips saved keys.
+  completed solve (atomic rename). `--resume` skips compatible saved keys.
 - Cooperative stop: creating the file `STOP_AFTER_CURRENT` stops the run
   after the current checkpoint; remove the file and resume with
   `--resume`.
@@ -216,12 +218,13 @@ e.g. `sphere|1000x1000x25|rep0|CDF-PGD`, `migration|r5|CDF-PGD`,
 | ----- | ------------------------------------------------------------ |
 | status | C converged, T time limit, I iteration limit, L line-search stagnation, F failure, S penalty-stationarity reached (migration), A accepted by the native solver / stationary |
 | iters | Number of completed, recorded iterations                     |
-| time  | Wall-clock seconds of the solve                              |
+| time  | Solver seconds measured with the clock specified below       |
+| time_clock | `process_cpu` identifies new CDF-PGD CPU timings. Earlier CDF-PGD records without this marker report wall-clock seconds. |
 | res   | Stationarity residual: distance of -grad f to the normal cone of the feasible set (identical measure for all methods) |
 | vio   | Equality violation \|\|h(X)\|\|                              |
 | fun   | Objective value at the endpoint                              |
 | rank  | Numerical rank of the endpoint (LMSVD)                       |
-| hist  | Per-iterate (time, res, vio, iteration) snapshots            |
+| hist  | Synthetic solves store (time, res, vio, iteration). Time uses the same clock as the reported solver time. |
 | svd_diagnostics | LMSVD call count, nonconvergences, maximal relative residual, iteration statistics |
 
 ### Problem-specific fields
@@ -231,7 +234,8 @@ e.g. `sphere|1000x1000x25|rep0|CDF-PGD`, `migration|r5|CDF-PGD`,
   algorithm2_trace, input/test SHA-256 digests
 - denoise: PSNR of the noisy image and of the CDF-PGD / NLM / BM3D
   outputs on the corrupted pixels, clean-pixel RMSE of CDF-PGD, its
-  rank, iterations, and time
+  rank, iterations, and solver time (`cdf_time`). The record's
+  `time_clock` applies to `cdf_time` and to CDF-PGD's timestamps in `hist`.
 
 Data arrays (migration estimates, denoising panels) are written to
 `results/arrays/` as .npz files.
@@ -242,13 +246,15 @@ Data arrays (migration estimates, denoising panels) are written to
 stationarity vs. time, and violation vs. iteration for the sphere and
 graph instances at sizes 1000 and 2000 — to `figures/`.  The denoising
 panel `figures/denoising_effect_rank50.png` is written at the end of
-`--exp denoise`.
+`--exp denoise`. Read the time axis with the clock indicated for each
+method. CPU time and wall time measure different quantities.
 
 ## Reproducibility
 
 Each configuration is run once with a fixed seed; no averaging is
 performed (REPETITIONS = 1).  Timed solves run sequentially with one
-BLAS/OpenMP thread.  Times are wall-clock seconds.
+BLAS/OpenMP thread. CDF-PGD reports process CPU seconds. Timed
+comparison solvers report wall-clock seconds.
 
 | Experiment                            | Iteration limit | Time limit |
 | ------------------------------------- | --------------- | ---------- |
@@ -270,10 +276,6 @@ SEED_DATA = 42 (synthetic data), SEED_INIT = 1000 (shared initialization),
 MIGRATION_SEED = 2024 (holdout split), DENOISE_SEED = 7 (image noise).
 Every instance/method is solved exactly once.
 
-Why: one fixed-seed run per configuration, as prescribed by the
-paper's protocol, keeps the suite reproducible and the total wall-clock
-cost bounded.
-
 ### Single-threaded BLAS
 
 OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MKL_NUM_THREADS,
@@ -281,18 +283,21 @@ VECLIB_MAXIMUM_THREADS, NUMEXPR_NUM_THREADS and BLIS_NUM_THREADS are all
 set to 1 before NumPy is imported, in the parent process and in every
 worker process spawned by the task pool.
 
-Why: deterministic single-threaded execution; timings are wall-clock
-seconds of serial solves and do not depend on the machine's core count.
+### Solver clocks and time limits
 
-### Hard wall-clock limits
+CDF-PGD starts `time.process_time()` on entering the solver, before its
+initial rank projection. Input generation and loading precede the timer.
+Synthetic runs include the residual and constraint-violation diagnostics
+in the timing. After evaluating both diagnostics at a completed iterate,
+CDF-PGD checks for convergence (C), then the CPU limit (T), then the
+iteration limit (I). A projection or line search may take CPU time past
+the limit. The returned time is the CPU time actually consumed, including
+that overrun. Migration and denoising use the same CPU clock for total
+time and history timestamps and have the iteration budgets listed above.
 
-Timed solves run serially, each in its own spawn subprocess.  A watchdog
-outside the worker enforces the deadline even while the worker is inside a
-native LAPACK call; at the cutoff the last completed, diagnosed iterate is
-retained (status T) and incomplete work is discarded.
-
-Why: a Python worker cannot interrupt a native call, so an in-process
-time check alone cannot guarantee the stated budgets.
+For the synthetic comparison solvers, the external wall-clock watchdog
+can stop a worker during a native LAPACK call. At the cutoff it retains
+the last completed, diagnosed iterate (status T).
 
 ### LMSVD for every large SVD
 
@@ -327,7 +332,8 @@ and is not globally smooth there.
 ### Checkpointing and resume
 
 `results/results.json` is rewritten atomically (temp file + replace) after
-every completed solve; `--resume` skips already-saved keys; the file
+every completed solve. With `--resume`, only CDF-PGD records marked
+`time_clock: process_cpu` qualify as completed CPU runs. The file
 `STOP_AFTER_CURRENT` stops the suite cooperatively after the current
 checkpoint.  `results/environment.json` fingerprints the source (SHA-256),
 configuration, package versions, Python and platform; resuming with a
@@ -380,7 +386,7 @@ resumable without losing completed work or mixing settings.
 | alm_pgd           | Augmented Lagrangian with monotone projected-gradient subproblems |
 | solve_eq          | Native SLSQP / trust-constr on EQ1/EQ2                       |
 | res / vio         | Stationarity residual and equality violation                 |
-| _hard_limited_task | Watchdog-enforced serial execution with checkpointing        |
+| _hard_limited_task | Worker execution for synthetic tasks with a wall-clock watchdog for comparison solvers |
 
 ## Files and data
 

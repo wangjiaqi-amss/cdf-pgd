@@ -17,7 +17,8 @@ This is a reproduction script for the numerical experiments section. It implemen
 
 All tunable parameters live in the CONFIGURATION section below.  Every solve
 runs single threaded; timed solves run serially in separate worker processes.
-A watchdog enforces the stated wall-clock budgets.
+CDF-PGD measures process CPU time. Comparison solvers with time limits use
+a wall-clock watchdog.
 
 Usage
 -----
@@ -85,8 +86,8 @@ NPROC = 1  # timed solves run serially
 RES_TOL = 1e-4  # stationarity residual tolerance
 VIO_TOL = 1e-6  # equality violation tolerance
 MAXITER = 300  # iteration budget per solve
-MAXTIME = 120.0  # wall-clock budget per solve, seconds
-MAXTIME_LARGE = 600.0  # wall-clock budget for the appended large instance
+MAXTIME = 120.0  # seconds per solve: process CPU for CDF-PGD, wall for baselines
+MAXTIME_LARGE = 600.0  # same clocks for the appended large instance
 
 # --- CDF-PGD --------------------------------------------------------------
 BETA = 1.0  # penalty parameter for spherical fitting / graphs
@@ -748,6 +749,7 @@ def converged(prob, X):
 
 RESUME = False
 _WORKER_PIPE = None
+_WORKER_CPU_RUN = None  # local to a spawned CDF worker; used only on failure
 _BUDGET_START = None
 _BUDGET_SECONDS = None
 
@@ -782,14 +784,16 @@ def _start_budget(prob, X0, seconds, eq=False):
 class _Run:
     """Records only completed iterates, including their common diagnostics."""
 
-    def __init__(self, prob):
+    def __init__(self, prob, *, cpu_time=False):
         self.prob = prob
-        self.t0 = _BUDGET_START if _BUDGET_START is not None else time.perf_counter()
+        self.cpu_time = cpu_time
+        self.clock = time.process_time if cpu_time else time.perf_counter
+        self.t0 = self.clock() if cpu_time or _BUDGET_START is None else _BUDGET_START
         self.k, self.hist, self.last = 0, [], None
 
     @property
     def elapsed(self):
-        return time.perf_counter() - self.t0
+        return self.clock() - self.t0
 
     def record(self, X):
         _budget_check()
@@ -807,7 +811,8 @@ class _Run:
             fun=self.prob._metric_fun,
             rank=self.prob._metric_rank,
         )
-        _send_progress(("snapshot", self.last))
+        if not self.cpu_time:
+            _send_progress(("snapshot", self.last))
         return rr, vv
 
     def stop_status(self, rr, vv, maxiter, maxtime):
@@ -824,6 +829,8 @@ class _Run:
         _budget_check()
         out = dict(self.last)
         out.update(X=X, status=status, time=self.elapsed)
+        if self.cpu_time:
+            out["time_clock"] = "process_cpu"
         return out
 
 
@@ -847,13 +854,18 @@ def _timed_worker(conn, task, fn):
     except _BudgetExpired:
         conn.send(("expired",))
     except BaseException:
+        if _WORKER_CPU_RUN is not None:
+            run = _WORKER_CPU_RUN
+            snapshot = dict(run.last or {})
+            snapshot["time"] = run.elapsed
+            conn.send(("snapshot", snapshot))
         conn.send(("error", traceback.format_exc()))
     finally:
         conn.close()
 
 
 def _hard_limited_task(task, fn):
-    """Enforce wall time outside the worker, even during a native LAPACK call.
+    """Run one isolated solve; a worker requesting a wall budget gets a watchdog.
 
     Data construction and worker startup precede the budget. At a cutoff the
     last completed, diagnosed iterate is retained; incomplete work is discarded.
@@ -913,16 +925,23 @@ def _hard_limited_task(task, fn):
         snapshot = dict(
             iters=eq_iters, res=rr, vio=vv, fun=ff, endpoint_time=endpoint_time
         )
-    if snapshot is None:
-        snapshot = dict(
-            iters=0, res=float("inf"), vio=float("inf"), endpoint_time=0.0, hist=[]
-        )
-    snapshot = dict(snapshot)
+    key = _task_key(task, fn)
+    empty_snapshot = dict(iters=0, res=float("inf"), vio=float("inf"),
+                          endpoint_time=0.0, hist=[])
+    if key.endswith("|CDF-PGD"):
+        # A CPU cutoff returns a normal result from cdf_pgd. An incomplete
+        # worker here indicates a failure, not a timeout.
+        snapshot = empty_snapshot | (snapshot or {})
+        snapshot.update(status="F", time_clock="process_cpu",
+                        error=error or f"Worker exited with code {proc.exitcode}")
+        snapshot.setdefault("time", float("nan"))
+        return dict(key=key, res=snapshot)
+    snapshot = dict(snapshot if snapshot is not None else empty_snapshot)
     used = time.perf_counter() - started if error and started else (limit or 0.0)
     snapshot.update(status="F" if error else "T", time=min(used, limit or used))
     if error:
         snapshot["error"] = error
-    return dict(key=_task_key(task, fn), res=snapshot)
+    return dict(key=key, res=snapshot)
 
 
 def write_environment():
@@ -1017,7 +1036,10 @@ def _bb_step(S, Z, even, alpha_lo=ALPHA_LO, alpha_hi=ALPHA_HI):
 
 def cdf_pgd(prob, X0, beta=BETA, maxiter=MAXITER, maxtime=MAXTIME):
     """Algorithm 2, with the manuscript's common endpoint stopping test."""
-    run = _Run(prob)
+    global _WORKER_CPU_RUN
+    run = _Run(prob, cpu_time=True)
+    if _WORKER_PIPE is not None:
+        _WORKER_CPU_RUN = run
     X, U, s, V = rank_projection(np.array(X0, dtype=float, copy=True), prob.r)
     phi = cdf_value(prob, X, beta)
     phis, eta, alpha = [phi], ETA0, ALPHA0
@@ -1041,7 +1063,6 @@ def cdf_pgd(prob, X0, beta=BETA, maxiter=MAXITER, maxtime=MAXTIME):
         mu = max(phis[max(0, run.k - MEMORY) : run.k + 1])
         alpha_t = alpha
         while True:
-            _budget_check()
             Y, Uc, sc, Vc = rank_projection(X - alpha_t * G, prob.r, Y0=V)
             phiY = cdf_value(prob, Y, beta)
             if (
@@ -1054,7 +1075,6 @@ def cdf_pgd(prob, X0, beta=BETA, maxiter=MAXITER, maxtime=MAXTIME):
             if alpha_t < np.finfo(float).tiny or np.array_equal(X - alpha_t * G, X):
                 run.record(X)
                 return run.finish(X, "L")
-        _budget_check()
         X_prev, G_prev = X, G
         X, U, s, V, phi = Y, Uc, sc, Vc, phiY
         phis.append(phi)
@@ -1065,7 +1085,7 @@ def cdf_pgd(prob, X0, beta=BETA, maxiter=MAXITER, maxtime=MAXTIME):
 def cdf_pgd_image(prob, X0):
     """Image Algorithm 2 core with the prescribed fixed 2000-step budget."""
     beta, nsteps = DENOISE_BETA, DENOISE_STEPS
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     X, U, s, V = rank_projection(np.array(X0, dtype=float, copy=True), prob.r)
     alpha, eta, X_prev, G_prev = ALPHA0, ETA0, None, None
     phi = cdf_value(prob, X, beta)
@@ -1098,7 +1118,7 @@ def cdf_pgd_image(prob, X0):
         phis.append(phi)
         alpha = alpha_t
         if (k + 1) % 100 == 0 or k + 1 == nsteps:
-            hist.append((time.perf_counter() - t0, k + 1, phi, prob.hnorm(X)))
+            hist.append((time.process_time() - t0, k + 1, phi, prob.hnorm(X)))
             print(
                 f"{prob.name}: {k+1}/{nsteps}, phi={phi:.6e}, vio={prob.hnorm(X):.3e}",
                 flush=True,
@@ -1106,7 +1126,7 @@ def cdf_pgd_image(prob, X0):
     return dict(
         X=X,
         iters=nsteps,
-        time=time.perf_counter() - t0,
+        time=time.process_time() - t0,
         hist=hist,
         refinement_counts=[0, 0],
     )
@@ -1118,7 +1138,7 @@ def cdf_pgd_migration(prob, X0):
     The only dissolving update is the threshold-triggered, strictly descending
     update inside the loop. There are no initial or final refinements.
     """
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     beta = MIGRATION_BETA
     X, U, s, V = rank_projection(np.array(X0, dtype=float, copy=True), prob.r)
     phi = cdf_value(prob, X, beta)
@@ -1136,7 +1156,7 @@ def cdf_pgd_migration(prob, X0):
         step = dict(k=k, cdf_residual=rho, eta=eta, phi=phi, terminal=terminal)
         trace.append(step)
         if k % 100 == 0 or terminal:
-            hist.append((time.perf_counter() - t0, k, phi, prob.hnorm(X)))
+            hist.append((time.process_time() - t0, k, phi, prob.hnorm(X)))
             print(
                 f"migration: {k}/{MIGRATION_STEPS}, phi={phi:.6e}, "
                 f"cdf_res={rho:.3e}, vio={prob.hnorm(X):.3e}",
@@ -1196,7 +1216,7 @@ def cdf_pgd_migration(prob, X0):
         alpha = alpha_t
 
     return dict(
-        X=X, iters=k, time=time.perf_counter() - t0, hist=hist, status=status,
+        X=X, iters=k, time=time.process_time() - t0, hist=hist, status=status,
         phi=phi, cdf_residual=rho, cdf_tolerance=MIGRATION_CDF_TOL,
         refinement_counts=[0, 0], threshold_trigger_count=len(acceleration_log),
         acceleration_count=acceleration_count, acceleration_log=acceleration_log,
@@ -1768,7 +1788,9 @@ def _run_tasks(tasks, fn, label):
     results, previous = {}, _load_results()
     for task in tasks:
         key = _task_key(task, fn)
-        if RESUME and key in previous:
+        if (RESUME and key in previous and
+                (not key.endswith("|CDF-PGD") or
+                 previous[key].get("time_clock") == "process_cpu")):
             results[key] = previous[key]
             print(f"[{label}] resume {key}", flush=True)
             continue
@@ -1825,7 +1847,8 @@ def _sphere_task(args):
         "SD-RTR": lambda: sd_rtr(prob, X0, MAXITER, maxtime),
         "ALM-PGD": lambda: alm_pgd(prob, X0, MAXITER, maxtime),
     }[method]
-    _start_budget(prob, X0, maxtime)
+    if method != "CDF-PGD":
+        _start_budget(prob, X0, maxtime)
     return dict(key=f"{kind}|{n}x{p}x{r}|rep{rep}|{method}", res=_summarise(fn()))
 
 
@@ -1843,7 +1866,8 @@ def _graph_task(args):
         "SD-RTR": lambda: sd_rtr(prob, X0, MAXITER, maxtime),
         "ALM-PGD": lambda: alm_pgd(prob, X0, MAXITER, maxtime),
     }[method]
-    _start_budget(prob, X0, maxtime)
+    if method != "CDF-PGD":
+        _start_budget(prob, X0, maxtime)
     return dict(key=f"{kind}|{n}x{p}x{r}|rep{rep}|{method}", res=_summarise(fn()))
 
 
@@ -1873,7 +1897,6 @@ def _eq_cdf_task(args):
         AdjA, AdjB, _ = make_graph(n, p, GRAPH_AVG_DEG, SEED_DATA)
         prob = GraphSimilarity(AdjA, AdjB, r)
         X0 = np.ones((n, p)) / np.sqrt(n * p)
-    _start_budget(prob, X0, EQ_MAXTIME)
     out = cdf_pgd(prob, X0, BETA, EQ_MAXITER, EQ_MAXTIME)
     rec = _summarise(out)
     rec["fun"] = float(prob.f(out["X"]))
@@ -2012,7 +2035,8 @@ def exp_migration():
 
         key = f"migration|r{r}|CDF-PGD"
         array_path = array_dir / f"migration_r{r}_CDF-PGD.npz"
-        if RESUME and key in results and array_path.is_file():
+        if (RESUME and results.get(key, {}).get("time_clock") == "process_cpu"
+                and array_path.is_file()):
             print(f"[migration] resume {key}", flush=True)
         else:
             prob = Migration(R, mask, F, b, r)
@@ -2026,6 +2050,7 @@ def exp_migration():
                 mae=float(np.mean(np.abs(err))),
                 iters=int(o["iters"]),
                 time=float(o["time"]),
+                time_clock="process_cpu",
                 rank=int(numerical_rank(X)),
                 refinement_counts=o["refinement_counts"],
                 hist=o["hist"],
@@ -2112,7 +2137,8 @@ def exp_denoise():
     for kind in DENOISE_REGIONS:
         key = f"denoise|{kind}"
         array_path = array_dir / f"denoise_{kind}.npz"
-        if RESUME and key in results and array_path.is_file():
+        if (RESUME and results.get(key, {}).get("time_clock") == "process_cpu"
+                and array_path.is_file()):
             with np.load(array_path) as saved:
                 panels[kind] = (
                     saved["noisy"],
@@ -2153,6 +2179,7 @@ def exp_denoise():
             cdf_rank=int(numerical_rank(Xcdf)),
             cdf_iters=int(o["iters"]),
             cdf_time=float(o["time"]),
+            time_clock="process_cpu",
             hist=o["hist"],
             refinement_counts=o["refinement_counts"],
             bm3d_threads=1,
@@ -2220,7 +2247,11 @@ def make_triptych(kind, n, p, r, fname):
         ax.grid(True, which="both", alpha=0.25, lw=0.5)
         ax.tick_params(labelsize=9)
     axes[0].set_xlabel("iteration", fontsize=11)
-    axes[1].set_xlabel("time (s)", fontsize=11)
+    time_label = "wall time (s)"
+    if runs.get("CDF-PGD", {}).get("time_clock") == "process_cpu":
+        time_label = ("CDF-PGD: CPU / others: wall (s)"
+                      if len(runs) > 1 else "process CPU time (s)")
+    axes[1].set_xlabel(time_label, fontsize=11)
     axes[2].set_xlabel("iteration", fontsize=11)
     # All four methods are plotted with the identical stationarity measure:
     # the distance of grad f to the normal cone of the feasible set.
