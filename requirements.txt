@@ -12,3 +12,4 @@ matplotlib>=3.8,<4            # convergence plots and the denoising panel
 scikit-image>=0.24,<1         # Cameraman test image and the NLM baseline
 bm3d>=4.0,<5                  # BM3D baseline (single-threaded profile)
 threadpoolctl>=3.2,<4         # environment fingerprint (results/environment.json)
+psutil>=5.9.6,<8              # CPU watchdog for isolated comparison solvers

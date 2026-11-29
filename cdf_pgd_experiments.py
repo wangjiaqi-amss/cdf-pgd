@@ -17,8 +17,7 @@ This is a reproduction script for the numerical experiments section. It implemen
 
 All tunable parameters live in the CONFIGURATION section below.  Every solve
 runs single threaded; timed solves run serially in separate worker processes.
-CDF-PGD measures process CPU time. Comparison solvers with time limits use
-a wall-clock watchdog.
+All reported solver times and time limits use process CPU seconds.
 
 Usage
 -----
@@ -86,8 +85,8 @@ NPROC = 1  # timed solves run serially
 RES_TOL = 1e-4  # stationarity residual tolerance
 VIO_TOL = 1e-6  # equality violation tolerance
 MAXITER = 300  # iteration budget per solve
-MAXTIME = 120.0  # seconds per solve: process CPU for CDF-PGD, wall for baselines
-MAXTIME_LARGE = 600.0  # same clocks for the appended large instance
+MAXTIME = 120.0  # process CPU seconds per solve
+MAXTIME_LARGE = 600.0  # CPU budget for the appended large instance
 
 # --- CDF-PGD --------------------------------------------------------------
 BETA = 1.0  # penalty parameter for spherical fitting / graphs
@@ -749,7 +748,7 @@ def converged(prob, X):
 
 RESUME = False
 _WORKER_PIPE = None
-_WORKER_CPU_RUN = None  # local to a spawned CDF worker; used only on failure
+_WORKER_RUN = None  # most recent synthetic iterate, for failure reporting
 _BUDGET_START = None
 _BUDGET_SECONDS = None
 
@@ -758,13 +757,13 @@ class _BudgetExpired(Exception):
     """The prescribed solve budget has expired."""
 
 
-def _budget_check():
-    if (
-        _BUDGET_START is not None
-        and _BUDGET_SECONDS is not None
-        and time.perf_counter() - _BUDGET_START >= _BUDGET_SECONDS
-    ):
-        raise _BudgetExpired
+def _budget_check(start=None, seconds=None):
+    if start is None:
+        start, seconds = _BUDGET_START, _BUDGET_SECONDS
+    if seconds is not None:
+        elapsed = time.process_time() - start
+        if elapsed >= seconds:
+            raise _BudgetExpired(elapsed)
 
 
 def _send_progress(message):
@@ -774,26 +773,34 @@ def _send_progress(message):
 
 def _start_budget(prob, X0, seconds, eq=False):
     global _BUDGET_START, _BUDGET_SECONDS
+    if _WORKER_PIPE is None:
+        return
+    import psutil
+
     if eq:
         _send_progress(("eq_setup", prob, np.asarray(X0)))
+    # Sample the same OS counters the parent will read. They can have a
+    # different precision from Python's in-process CPU timer.
+    usage = psutil.Process().cpu_times()
     _BUDGET_SECONDS = float(seconds)
-    _BUDGET_START = time.perf_counter()
-    _send_progress(("start", _BUDGET_START, _BUDGET_SECONDS))
+    _BUDGET_START = time.process_time()
+    _send_progress(("start", usage.user + usage.system, _BUDGET_SECONDS))
 
 
 class _Run:
     """Records only completed iterates, including their common diagnostics."""
 
-    def __init__(self, prob, *, cpu_time=False):
+    def __init__(self, prob):
+        global _WORKER_RUN
         self.prob = prob
-        self.cpu_time = cpu_time
-        self.clock = time.process_time if cpu_time else time.perf_counter
-        self.t0 = self.clock() if cpu_time or _BUDGET_START is None else _BUDGET_START
+        self.t0 = time.process_time() if _BUDGET_START is None else _BUDGET_START
         self.k, self.hist, self.last = 0, [], None
+        if _WORKER_PIPE is not None:
+            _WORKER_RUN = self
 
     @property
     def elapsed(self):
-        return self.clock() - self.t0
+        return time.process_time() - self.t0
 
     def record(self, X):
         _budget_check()
@@ -811,7 +818,7 @@ class _Run:
             fun=self.prob._metric_fun,
             rank=self.prob._metric_rank,
         )
-        if not self.cpu_time:
+        if _BUDGET_SECONDS is not None:
             _send_progress(("snapshot", self.last))
         return rr, vv
 
@@ -827,10 +834,10 @@ class _Run:
 
     def finish(self, X, status):
         _budget_check()
+        elapsed = self.elapsed
+        _send_progress(("timer_stopped", elapsed))
         out = dict(self.last)
-        out.update(X=X, status=status, time=self.elapsed)
-        if self.cpu_time:
-            out["time_clock"] = "process_cpu"
+        out.update(X=X, status=status, time=elapsed, time_clock="process_cpu")
         return out
 
 
@@ -851,70 +858,80 @@ def _timed_worker(conn, task, fn):
     _WORKER_PIPE = conn
     try:
         conn.send(("done", fn(task)))
-    except _BudgetExpired:
-        conn.send(("expired",))
+    except _BudgetExpired as exc:
+        conn.send(("expired", exc.args[0]))
     except BaseException:
-        if _WORKER_CPU_RUN is not None:
-            run = _WORKER_CPU_RUN
-            snapshot = dict(run.last or {})
-            snapshot["time"] = run.elapsed
-            conn.send(("snapshot", snapshot))
-        conn.send(("error", traceback.format_exc()))
+        elapsed = float("nan")
+        if _WORKER_RUN is not None:
+            elapsed = _WORKER_RUN.elapsed
+            conn.send(("snapshot", _WORKER_RUN.last or {}))
+        elif _BUDGET_START is not None:
+            elapsed = time.process_time() - _BUDGET_START
+        conn.send(("error", traceback.format_exc(), elapsed))
     finally:
         conn.close()
 
 
 def _hard_limited_task(task, fn):
-    """Run one isolated solve; a worker requesting a wall budget gets a watchdog.
+    """Run one isolated solve, polling worker CPU for budgeted comparison methods."""
+    import psutil
 
-    Data construction and worker startup precede the budget. At a cutoff the
-    last completed, diagnosed iterate is retained; incomplete work is discarded.
-    EQ diagnostics follow the native solve and are excluded from solve time.
-    """
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe(duplex=False)
     proc = ctx.Process(target=_timed_worker, args=(child, task, fn))
     proc.start()
     child.close()
-    deadline = limit = started = snapshot = result = error = None
+    started = limit = snapshot = result = error = None
+    elapsed = None
+    expired = False
     eq_prob = eq_X = None
     eq_iters, endpoint_time = 0, 0.0
-    while True:
-        remaining = (
-            1.0 if deadline is None else max(0.0, deadline - time.perf_counter())
-        )
-        if deadline is not None and remaining <= 0.0:
-            break
-        if parent.poll(min(remaining, 1.0)):
-            try:
-                msg = parent.recv()
-            except EOFError:
+    try:
+        worker = psutil.Process(proc.pid)
+        while True:
+            # This wait schedules polls; it never consumes the solver budget.
+            if parent.poll(0.05 if limit is not None else 1.0):
+                try:
+                    msg = parent.recv()
+                except EOFError:
+                    break
+                if msg[0] == "start":
+                    started, limit = msg[1:]
+                elif msg[0] == "eq_setup":
+                    eq_prob, eq_X = msg[1:]
+                elif msg[0] == "eq_snapshot":
+                    eq_X, eq_iters, endpoint_time = msg[1:]
+                elif msg[0] == "timer_stopped":
+                    elapsed, limit = msg[1], None
+                elif msg[0] == "snapshot":
+                    snapshot = msg[1]
+                elif msg[0] == "done":
+                    result = msg[1]
+                    break
+                elif msg[0] == "error":
+                    error = msg[1]
+                    if elapsed is None:
+                        elapsed = msg[2]
+                    break
+                elif msg[0] == "expired":
+                    expired, elapsed = True, msg[1]
+                    break
+            elif not proc.is_alive():
                 break
-            if msg[0] == "start":
-                started, limit = msg[1:]
-                deadline = started + limit
-            elif msg[0] == "eq_setup":
-                eq_prob, eq_X = msg[1:]
-            elif msg[0] == "eq_snapshot":
-                eq_X, eq_iters, endpoint_time = msg[1:]
-            elif msg[0] == "native_finished":
-                deadline = None
-            elif msg[0] == "snapshot":
-                snapshot = msg[1]
-            elif msg[0] == "done":
-                result = msg[1]
-                break
-            elif msg[0] == "error":
-                error = msg[1]
-                break
-            elif msg[0] == "expired":
-                break
-        elif not proc.is_alive():
-            break
-    if proc.is_alive():
-        proc.terminate()
-    proc.join()
-    parent.close()
+            elif limit is not None:
+                try:
+                    usage = worker.cpu_times()
+                except psutil.NoSuchProcess:
+                    continue  # Drain the pipe to distinguish completion from failure.
+                used = usage.user + usage.system - started
+                if used >= limit and not parent.poll():
+                    expired, elapsed = True, used
+                    break
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+        proc.join()
+        parent.close()
     if result is not None:
         return result
     if eq_prob is not None:
@@ -928,19 +945,11 @@ def _hard_limited_task(task, fn):
     key = _task_key(task, fn)
     empty_snapshot = dict(iters=0, res=float("inf"), vio=float("inf"),
                           endpoint_time=0.0, hist=[])
-    if key.endswith("|CDF-PGD"):
-        # A CPU cutoff returns a normal result from cdf_pgd. An incomplete
-        # worker here indicates a failure, not a timeout.
-        snapshot = empty_snapshot | (snapshot or {})
-        snapshot.update(status="F", time_clock="process_cpu",
-                        error=error or f"Worker exited with code {proc.exitcode}")
-        snapshot.setdefault("time", float("nan"))
-        return dict(key=key, res=snapshot)
-    snapshot = dict(snapshot if snapshot is not None else empty_snapshot)
-    used = time.perf_counter() - started if error and started else (limit or 0.0)
-    snapshot.update(status="F" if error else "T", time=min(used, limit or used))
-    if error:
-        snapshot["error"] = error
+    snapshot = empty_snapshot | (snapshot or {})
+    snapshot.update(status="T" if expired else "F", time_clock="process_cpu",
+                    time=elapsed if elapsed is not None else float("nan"))
+    if not expired:
+        snapshot["error"] = error or f"Worker exited with code {proc.exitcode}"
     return dict(key=key, res=snapshot)
 
 
@@ -958,6 +967,7 @@ def write_environment():
         "scikit-image",
         "bm3d",
         "bm4d",
+        "psutil",
     ):
         try:
             packages[name] = version(name)
@@ -1036,10 +1046,7 @@ def _bb_step(S, Z, even, alpha_lo=ALPHA_LO, alpha_hi=ALPHA_HI):
 
 def cdf_pgd(prob, X0, beta=BETA, maxiter=MAXITER, maxtime=MAXTIME):
     """Algorithm 2, with the manuscript's common endpoint stopping test."""
-    global _WORKER_CPU_RUN
-    run = _Run(prob, cpu_time=True)
-    if _WORKER_PIPE is not None:
-        _WORKER_CPU_RUN = run
+    run = _Run(prob)
     X, U, s, V = rank_projection(np.array(X0, dtype=float, copy=True), prob.r)
     phi = cdf_value(prob, X, beta)
     phis, eta, alpha = [phi], ETA0, ALPHA0
@@ -1549,27 +1556,28 @@ def make_eq_functions(prob, eq2):
 def solve_eq(prob, X0, eq2, solver, maxtime=EQ_MAXTIME, maxiter=EQ_MAXITER):
     """Native SciPy stopping followed by the common endpoint diagnostic."""
     global _BUDGET_SECONDS
+    t0 = time.process_time() if _BUDGET_START is None else _BUDGET_START
     from scipy.optimize import minimize
 
     U0, V0 = _initial_factors(prob, X0)
     z0 = _pack(U0, V0)
     fun, jac, con, conjac = make_eq_functions(prob, eq2)
-    t0 = _BUDGET_START if _BUDGET_START is not None else time.perf_counter()
     state = {"X": U0 @ V0.T, "iters": 0}
 
     def record(z, st=None):
-        _budget_check()
+        _budget_check(t0, maxtime)
         U, V = _unpack(z, prob.n, prob.p, prob.r)
         X = U @ V.T
         if not np.all(np.isfinite(X)):
             raise FloatingPointError("Nonfinite factorized iterate")
         state["X"], state["iters"] = X, state["iters"] + 1
-        _send_progress(("eq_snapshot", X, state["iters"], time.perf_counter() - t0))
-        _budget_check()
+        _send_progress(("eq_snapshot", X, state["iters"], time.process_time() - t0))
+        _budget_check(t0, maxtime)
         return False
 
     cons = [{"type": "eq", "fun": con, "jac": conjac}]
     try:
+        _budget_check(t0, maxtime)
         if solver == "SLSQP":
             opt = minimize(
                 fun,
@@ -1596,7 +1604,7 @@ def solve_eq(prob, X0, eq2, solver, maxtime=EQ_MAXTIME, maxiter=EQ_MAXITER):
                 },
                 callback=record,
             )
-        _budget_check()
+        _budget_check(t0, maxtime)
         U, V = _unpack(opt.x, prob.n, prob.p, prob.r)
         if np.all(np.isfinite(U @ V.T)):
             state["X"] = U @ V.T
@@ -1604,15 +1612,17 @@ def solve_eq(prob, X0, eq2, solver, maxtime=EQ_MAXTIME, maxiter=EQ_MAXITER):
         status = "A" if opt.success else ("I" if opt.nit >= maxiter else "F")
         message = str(opt.message)
     except _BudgetExpired:
-        raise
+        if _WORKER_PIPE is not None:
+            raise
+        status, message = "T", "Process CPU time limit"
     except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
         status, message = "F", str(exc)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
     _BUDGET_SECONDS = None
-    _send_progress(("native_finished", elapsed))
+    _send_progress(("timer_stopped", elapsed))
     X = state["X"]
     rr, vv, ff = res(prob, X), vio(prob, X), prob.f(X)
-    if rr <= RES_TOL and vv <= VIO_TOL:
+    if status != "T" and rr <= RES_TOL and vv <= VIO_TOL:
         status = "C"
     return dict(
         X=X,
@@ -1621,6 +1631,7 @@ def solve_eq(prob, X0, eq2, solver, maxtime=EQ_MAXTIME, maxiter=EQ_MAXITER):
         vio=vv,
         iters=state["iters"],
         time=elapsed,
+        time_clock="process_cpu",
         status=status,
         native_message=message,
     )
@@ -1788,9 +1799,7 @@ def _run_tasks(tasks, fn, label):
     results, previous = {}, _load_results()
     for task in tasks:
         key = _task_key(task, fn)
-        if (RESUME and key in previous and
-                (not key.endswith("|CDF-PGD") or
-                 previous[key].get("time_clock") == "process_cpu")):
+        if RESUME and previous.get(key, {}).get("time_clock") == "process_cpu":
             results[key] = previous[key]
             print(f"[{label}] resume {key}", flush=True)
             continue
@@ -2088,12 +2097,13 @@ def exp_migration():
         ):
             key = f"migration|r{r}|{label}"
             array_path = array_dir / f"migration_r{r}_{label}.npz"
-            if RESUME and key in results and array_path.is_file():
+            if (RESUME and results.get(key, {}).get("time_clock") == "process_cpu"
+                    and array_path.is_file()):
                 print(f"[migration] resume {key}", flush=True)
                 continue
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             Xc, it = fn()
-            elapsed = time.perf_counter() - t0
+            elapsed = time.process_time() - t0
             np.savez_compressed(array_path, X=Xc)
             e = Xc[tr, tc] - R[tr, tc]
             results[key] = dict(
@@ -2101,6 +2111,7 @@ def exp_migration():
                 mae=float(np.mean(np.abs(e))),
                 iters=int(it),
                 time=float(elapsed),
+                time_clock="process_cpu",
                 rank=int(numerical_rank(Xc)),
                 re=float(
                     100.0 * np.linalg.norm(Xc.sum(axis=1) - b) / np.linalg.norm(b)
@@ -2137,7 +2148,9 @@ def exp_denoise():
     for kind in DENOISE_REGIONS:
         key = f"denoise|{kind}"
         array_path = array_dir / f"denoise_{kind}.npz"
-        if (RESUME and results.get(key, {}).get("time_clock") == "process_cpu"
+        saved_run = results.get(key, {})
+        if (RESUME and saved_run.get("time_clock") == "process_cpu"
+                and "nlm_time" in saved_run and "bm3d_time" in saved_run
                 and array_path.is_file()):
             with np.load(array_path) as saved:
                 panels[kind] = (
@@ -2156,6 +2169,7 @@ def exp_denoise():
         Xcdf = o["X"]
 
         sigma = DENOISE_NU / 255.0
+        t0 = time.process_time()
         Xnlm = np.where(
             corrupted,
             denoise_nl_means(
@@ -2168,7 +2182,10 @@ def exp_denoise():
             ),
             Iclean,
         )
+        nlm_time = time.process_time() - t0
+        t0 = time.process_time()
         Xbm3d = np.where(corrupted, bm3d.bm3d(Icor, sigma, profile=profile), Iclean)
+        bm3d_time = time.process_time() - t0
 
         results[key] = dict(
             noisy=_psnr(Icor, Iclean, corrupted),
@@ -2179,6 +2196,8 @@ def exp_denoise():
             cdf_rank=int(numerical_rank(Xcdf)),
             cdf_iters=int(o["iters"]),
             cdf_time=float(o["time"]),
+            nlm_time=nlm_time,
+            bm3d_time=bm3d_time,
             time_clock="process_cpu",
             hist=o["hist"],
             refinement_counts=o["refinement_counts"],
@@ -2235,11 +2254,17 @@ def make_triptych(kind, n, p, r, fname):
         return
 
     fig, axes = plt.subplots(1, 3, figsize=(13.2, 3.6))
+    clocks = set()
     for m, run in runs.items():
-        h = np.array(run["hist"], dtype=float)
+        h = np.array(run.get("hist", []), dtype=float)
+        if not h.size:
+            continue
+        clock = "CPU" if run.get("time_clock") == "process_cpu" else "wall"
+        clocks.add(clock)
         style = dict(METHOD_STYLE[m], lw=FIGURE_LINEWIDTH)
         axes[0].semilogy(h[:, 3], np.maximum(h[:, 1], 1e-16), label=m, **style)
-        axes[1].semilogy(h[:, 0], np.maximum(h[:, 1], 1e-16), **style)
+        axes[1].semilogy(h[:, 0], np.maximum(h[:, 1], 1e-16),
+                         label=f"{m} ({clock})", **style)
         axes[2].semilogy(h[:, 3], np.maximum(h[:, 2], 1e-18), **style)
 
     for ax, tol in zip(axes, (RES_TOL, RES_TOL, VIO_TOL)):
@@ -2247,10 +2272,12 @@ def make_triptych(kind, n, p, r, fname):
         ax.grid(True, which="both", alpha=0.25, lw=0.5)
         ax.tick_params(labelsize=9)
     axes[0].set_xlabel("iteration", fontsize=11)
-    time_label = "wall time (s)"
-    if runs.get("CDF-PGD", {}).get("time_clock") == "process_cpu":
-        time_label = ("CDF-PGD: CPU / others: wall (s)"
-                      if len(runs) > 1 else "process CPU time (s)")
+    time_label = "process CPU time (s)"
+    if clocks == {"wall"}:
+        time_label = "wall time (s)"
+    elif len(clocks) > 1:
+        time_label = "solver time (s)"
+        axes[1].legend(fontsize=9, frameon=False)
     axes[1].set_xlabel(time_label, fontsize=11)
     axes[2].set_xlabel("iteration", fontsize=11)
     # All four methods are plotted with the identical stationarity measure:
